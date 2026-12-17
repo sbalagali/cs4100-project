@@ -1,0 +1,357 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath, amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{hyperref}
+\usepackage[numbers]{natbib}
+
+\graphicspath{{./}}
+
+\title{Predicting At-Risk Students: Phase 2\\
+\large Feature Selection, Stacking and Online Learning}
+\author{CS 4100 Course Project}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+% =====================================================================
+\section{Overview}
+
+We predict which students will fail their final math grade
+($\textit{at\_risk} = 1$ if $G3 < 10$) using the full UCI
+\emph{student-mat} dataset \citep{cortez2008, uci}: 395 students, 32.9\% at
+risk, with the period grades $G1$ and $G2$ removed. Phase 1 built a gradient
+boosting pipeline \citep{aima, sklearn} and a from-scratch random
+forest \citep{aima}. Phase 2 adds feature selection (1 point),
+stacking (1 point, AIMA \S19.8.3) and online learning (2 points, AIMA
+\S19.8.6) on top of those models. Results in brief:
+\begin{itemize}
+  \item \textbf{Feature selection} raised the forest's F1 from 0.319 to 0.446
+        (20 of 25 folds, $p<0.001$).
+  \item \textbf{Stacking} with a tuned cutoff beat Phase 1 gradient boosting
+        on F1 ($+0.092$) and ROC-AUC ($+0.012$, $p=0.013$). Averaging with a
+        feature-selected forest gave the best AUC overall, 0.698.
+  \item \textbf{Online learning:} retraining as students arrive improved
+        ROC-AUC over frozen models, and let the forest adapt to a school it
+        had never seen. A cost-weighted version of weighted majority beat the
+        frozen Phase 1 model.
+\end{itemize}
+
+\paragraph{Evaluation.} Every model is scored on the same 25 folds
+(stratified 5-fold cross-validation, repeated 5 times), and preprocessing is
+fit on the training folds only. Phase 1's single split was too noisy for
+395 students, and its scaler was fit before splitting. Two methods are
+compared fold by fold with a Wilcoxon signed-rank test \citep{wilcoxon1945}.
+We report the number of folds improved and the $p$-value. ROC-AUC is the
+main metric, because F1 depends on the cutoff: flagging \emph{every}
+student scores $F1 = 0.495$, more than either Phase 1 model
+(Table~\ref{tab:baseline}). At the default 0.5 cutoff both models flag far
+too few students.
+
+\begin{table}[H]
+\centering
+\caption{Phase 1 models under the Phase 2 evaluation (mean over 25 folds).}
+\label{tab:baseline}
+\begin{tabular}{lccc}
+\toprule
+model & F1 & ROC-AUC & recall \\
+\midrule
+flag every student         & 0.495 & 0.500 & 1.000 \\
+gradient boosting          & $0.423 \pm 0.074$ & $0.664 \pm 0.060$ & 0.363 \\
+random forest (100 trees)  & $0.319 \pm 0.095$ & $0.666 \pm 0.056$ & 0.218 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% =====================================================================
+\section{Feature selection}
+
+With 43 features (after one-hot encoding) and about 316 training students
+per fold, many features are mostly noise. We rank features on each training
+fold and keep the top $k$. We compare two rankers: \emph{mutual
+information} with the label, $I(X;Y)=\sum p(x,y)\log\frac{p(x,y)}{p(x)p(y)}$,
+which scores each feature alone, and \emph{random forest
+importance}: the Phase 1 forest's total Gini decrease per feature, which
+credits features for what they add alongside others. Choosing $k$ by the
+validation score would be optimistic. Instead, we use
+\emph{nested} cross-validation: inside each training fold, an inner 3-fold
+cross-validation picks $k \in \{3,5,8,10,15,20,43\}$ by ROC-AUC, using the
+forest ranking. Then the model is scored on the untouched validation fold.
+
+\begin{table}[H]
+\centering
+\caption{Nested feature selection vs all features (25 paired folds).}
+\label{tab:nested}
+\begin{tabular}{llcccc}
+\toprule
+model & metric & all $\rightarrow$ selected & change & folds better & $p$ \\
+\midrule
+random forest     & F1      & $0.319 \rightarrow 0.446$ & $+0.128$ & 20/25 & $<0.001$ \\
+                  & recall  & $0.218 \rightarrow 0.377$ & $+0.158$ & 23/25 & $<0.001$ \\
+                  & ROC-AUC & $0.666 \rightarrow 0.671$ & $+0.005$ & 14/25 & 0.578 \\
+gradient boosting & ROC-AUC & $0.664 \rightarrow 0.643$ & $-0.021$ & 7/25  & 0.033 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Selection made the forest much better at catching at-risk students
+(Table~\ref{tab:nested}), and the inner loop chose $k=3$ in 14 of 25 folds.
+The forest considers only $\sqrt{43}\approx 6$ random features per split, so
+with all features most candidates are weak. With the top few, every split
+uses a strong feature. Gradient boosting already focuses its splits on
+useful features, so selection only removed information: the inner loop
+usually kept all 43, and AUC dropped slightly. For small $k$, forest
+importance chose better subsets than mutual information. Its top five
+features were the same in all 25 folds: past failures, absences, going out,
+age and health. Mutual information agreed on failures and also ranked
+wanting higher education highly. Impurity importance is known to favor
+features with many values, like absences and age.
+
+% =====================================================================
+\section{Stacking}
+
+Stacking (AIMA \S19.8.3) trains several base models and a meta model
+that learns how much to trust each one. Our base models are the two Phase 1
+models plus logistic regression and 15-nearest neighbors, chosen to make
+different kinds of errors. Within each training fold, an inner 5-fold split
+gives every student an out-of-fold probability $p_j(\mathbf{x})$ from each
+base model. The meta model, a logistic regression
+$P(\text{at risk}\mid\mathbf{x})=\sigma\big(w_0+\sum_j w_j\,p_j(\mathbf{x})\big)$,
+is fit on these, so it never sees predictions on students a model trained
+on. \emph{stack\_fs} swaps the forest for the top 3 feature forest from
+Section 2, and \emph{average} is an unweighted mean of the base
+probabilities, used as a control. Because 0.5 flags too few students, every
+method also gets a \emph{tuned} cutoff that maximizes F1 on the training
+fold's out-of-fold predictions. The cutoff does not affect AUC.
+
+\begin{table}[H]
+\centering
+\caption{Stacking results, all with tuned cutoffs except the first row (25 folds).}
+\label{tab:stack}
+\begin{tabular}{lcc}
+\toprule
+method & F1 & ROC-AUC \\
+\midrule
+gradient boosting, cutoff 0.5 (Phase 1) & 0.423 & 0.664 \\
+gradient boosting                       & 0.506 & 0.664 \\
+logistic regression (best base model)   & 0.525 & 0.677 \\
+stack                                   & 0.515 & 0.676 \\
+average                                 & 0.516 & 0.676 \\
+stack\_fs                               & 0.505 & 0.689 \\
+average\_fs                             & \textbf{0.526} & \textbf{0.698} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The tuned cutoffs (about 0.16--0.29) alone raised gradient boosting's F1
+from 0.423 to 0.506 by roughly doubling recall. For a school, a false alarm
+costs much less than missing a struggling student. On top of tuning, the
+stack ranked students better than Phase 1 gradient boosting (AUC $+0.012$,
+19 of 25 folds, $p=0.013$). However, it did not beat its best member,
+logistic regression, or the plain average (both $p>0.5$). The meta weights
+show why: the three strong models got nearly equal weights (about 1.0 each)
+and $k$-NN got a negative one. With so little data, learning the weights
+finds nothing better than averaging. The best ranking came from averaging
+with the feature-selected forest (average\_fs, AUC 0.698), which beat
+logistic regression (18 of 25 folds, $p=0.005$) and the stack (20 of 25,
+$p=0.001$), because that forest makes different mistakes from the others.
+Since $k=3$ was fixed using the nested results, this number is slightly
+optimistic.
+
+% =====================================================================
+\section{Online learning}
+
+\paragraph{Setup.} To simulate a school receiving students over time, the
+students are put in order. The first 30\% (118) are base data, and the other
+277 arrive in batches of 20. Each method predicts a batch \emph{before} seeing
+its labels, then updates. This test-then-train protocol
+means every prediction is on an unseen student. In \emph{random} order the
+students are shuffled. In \emph{school drift} order all 349 GP students come
+first and the 46 MS students last, so the base data has no MS students. This
+is a simple form of concept drift. Each order uses 10
+shuffles, and comparisons are paired by stream.
+
+\paragraph{Methods.} Seven experts: gradient boosting, the forest and
+logistic regression, each either \emph{static} (frozen after the base data,
+as Phase 1 would be deployed) or \emph{retrained} from scratch on all
+students seen after every batch (cutoff re-picked too), plus an
+\emph{online} logistic regression that takes gradient steps on each new
+batch only. The \emph{weighted majority} algorithm \citep[\S19.8.6]{aima}
+combines them. Every expert starts with weight 1,
+the prediction is the weighted vote, and after each batch
+$w_i \leftarrow w_i\,\beta^{M_i}$ with $\beta=0.5$, where $M_i$ is expert
+$i$'s number of mistakes. Without knowing the best expert in advance, it is
+guaranteed that
+\[
+  M \le \frac{m\ln(1/\beta)+\ln n}{\ln\big(2/(1+\beta)\big)},
+\]
+where $M$ is its own mistakes, $m$ the best expert's and $n=7$. Because only
+a third of students are at risk, counting all mistakes equally rewards
+experts that rarely flag anyone. So we also test a \emph{cost-weighted}
+variant, $w_i \leftarrow w_i\,\beta^{F_i+2S_i}$, where a missed at-risk
+student ($S_i$) counts double a false alarm ($F_i$). That makes flagging
+everyone and flagging no one equally costly.
+
+\begin{table}[htbp]
+\centering
+\caption{Online results, mean over 10 streams per order. MS AUC = ROC-AUC on the 46 MS students only.}
+\label{tab:online}
+\begin{tabular}{lcc|cc}
+\toprule
+ & \multicolumn{2}{c|}{random order} & \multicolumn{2}{c}{school drift} \\
+method & AUC & mistakes & AUC & MS AUC \\
+\midrule
+static GB (Phase 1)  & 0.618 & 134 & 0.636 & 0.599 \\
+static RF (Phase 1)  & 0.633 & 145 & 0.635 & 0.579 \\
+static LR            & 0.620 & 139 & 0.620 & 0.678 \\
+retrain GB           & 0.647 & 134 & 0.645 & 0.574 \\
+retrain RF           & \textbf{0.662} & 126 & \textbf{0.662} & 0.654 \\
+retrain LR           & 0.658 & 131 & 0.653 & \textbf{0.712} \\
+online LR            & 0.621 & \textbf{110} & 0.593 & 0.643 \\
+weighted majority        & 0.633 & 112 & 0.614 & 0.611 \\
+weighted majority (cost) & 0.647 & 121 & 0.637 & 0.629 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{auc_curves.png}
+\caption{Cumulative ROC-AUC over the stream (mean of 10 streams per order). The dashed line marks where MS students start arriving.}
+\label{fig:onlineauc}
+\end{figure}
+
+\paragraph{Results.} Retraining on new students improved AUC over the frozen
+model in random order for logistic regression ($+0.038$, 9 of 10 streams,
+$p=0.004$) and the forest ($+0.029$, 9 of 10, $p=0.027$). For gradient
+boosting the gain was $+0.029$ (7 of 10, $p=0.064$), a consistent trend but
+not significant. Figure~\ref{fig:onlineauc} shows the gap growing as data
+arrives. Under drift, the retrained forest learned the new school: AUC on
+MS students rose from 0.579 to 0.654 (9 of 10, $p=0.014$). Retrained
+boosting did not adapt, likely because its trees are fit to errors that are
+dominated by the 300+ GP students. The online learner never beat its frozen
+version ($+0.001$ AUC in random order), since batches of 20 barely move its
+weights and its cutoff stays fixed. It made the fewest mistakes only because
+it flags few students (recall 0.55).
+
+Weighted majority easily met its guarantee. It made only 6.5 (random) and
+9.1 (drift) more mistakes than the best expert, against bounds of 261 and
+294. But the best expert by mistakes was usually the cautious online
+learner, which got 79\% of the final weight in random order, so under drift
+weighted majority ranked worse than the frozen Phase 1 model (1 of 10
+streams better, $p=0.004$). The cost-weighted variant spread its weight
+across the retrained models and beat frozen Phase 1 gradient boosting
+(AUC $+0.029$, 9 of 10, $p=0.014$) and, under drift, the textbook version
+($+0.023$, 8 of 10, $p=0.027$). The algorithm works well here once the
+mistakes it counts match the real cost of missing a struggling student.
+
+% =====================================================================
+\section{Reflection}
+
+\paragraph{What was your favorite part of the project?}
+My favorite part was the moment the ``flag every student'' baseline came
+back with an F1 of 0.495, higher than both of my Phase 1 models. At first it
+looked like something was broken. Working out why it was not broken changed
+how I read every number after that. It made me realize that F1 depends
+heavily on where the cutoff is, that my models were actually ranking
+students reasonably well but flagging far too few of them, and that ROC-AUC
+was the better way to compare models. That one result led directly to
+threshold tuning, which ended up being one of the biggest improvements in
+the whole project. I liked that a ``dumb'' baseline taught me more than
+some of the sophisticated methods did.
+
+\paragraph{What was your least favorite part of the project?}
+My least favorite part was how long the experiments took to run and how
+fragile long runs were. Rerunning everything takes about an hour, with the
+online simulation alone taking about 40 minutes, because the retrained
+models are refit after every batch in every stream. When I tried to double
+the number of streams to make the online results more convincing, the run
+was stopped after almost 50 minutes because my computer ran out of memory,
+and I had to settle for 10 streams per order. Waiting that long to see
+whether a small change helped made it hard to experiment freely. I also
+found it stressful to judge whether a result was ``significant enough''
+for the rubric, which is part of why I ended up adding paired statistical
+tests to every comparison.
+
+\paragraph{On what topic did your perspective change the most?}
+My perspective changed the most on ensemble learning, especially stacking.
+Before the project I assumed that learning how to combine models would
+always beat a simple combination, since the meta model can learn to trust
+the best members more. In practice, my stack was no better than its best
+single member or a plain average, and the learned weights were almost equal
+for the three strong models. On a dataset this small, there is not enough
+data for the meta model to learn anything an average does not already do.
+So my opinion of the \emph{learned} part of stacking went down. At the same
+time, my opinion of ensembling in general went up: the best model in the
+project was a plain average that included a very different member (the
+forest using only three features), which showed me that what matters most is
+that the members make different mistakes.
+
+\paragraph{If you had more time, what would you improve?}
+I would improve the online learning part. The truly online model (logistic
+regression updated by gradient steps) never beat the frozen model, because
+each batch of 20 students moved its weights very little and its
+preprocessing and cutoff never changed after the base data. I would tune its
+step size, try updating the cutoff online as well, and compare against
+retraining only on a sliding window of recent students so that it can forget
+old patterns under drift. I would also run more streams per order with fewer
+parallel workers, so the memory limit is not a problem, and test a more
+realistic drift, for example training on the math class and streaming in
+students from the Portuguese class dataset.
+
+\paragraph{If you had more time, what new technique would you try?}
+I would try learning a Bayes net with a hidden variable. Several of the most
+important features, such as absences, going out, alcohol use and study time,
+look like symptoms of one underlying thing, something like a student's
+engagement with school, which is never measured directly. A Bayes net with a
+hidden ``engagement'' variable could model this explicitly, would give
+probabilities that are easier to explain to a teacher than a forest's vote,
+and would let a school ask questions like ``how much would the risk drop if
+this student's absences went down?'' That kind of reasoning about causes
+and interventions is something none of my current models can do.
+
+\paragraph{Recommendations for future students (optional).}
+I would recommend starting with a careful evaluation setup before trying
+new methods. Repeated cross-validation, trivial baselines and paired
+comparisons took time to build, but they are what made it possible to tell
+real improvements from noise on a dataset this small. For the course, it
+would help to say more concretely how ``some recognizable positive impact''
+is judged, for example whether statistical significance is expected.
+
+% =====================================================================
+\bibliographystyle{plainnat}
+\begin{thebibliography}{99}
+
+\bibitem[Cortez and Silva(2008)]{cortez2008}
+P.~Cortez and A.~Silva.
+\newblock Using data mining to predict secondary school student performance.
+\newblock In \emph{Proceedings of the 5th Future Business Technology Conference (FUBUTEC)}, pages 5--12, 2008.
+
+\bibitem[Pedregosa et~al.(2011)]{sklearn}
+F.~Pedregosa et~al.
+\newblock Scikit-learn: machine learning in {P}ython.
+\newblock \emph{Journal of Machine Learning Research}, 12:2825--2830, 2011.
+
+\bibitem[Russell and Norvig(2021)]{aima}
+S.~Russell and P.~Norvig.
+\newblock \emph{Artificial Intelligence: A Modern Approach}.
+\newblock Pearson, 4th edition, 2021.
+
+\bibitem[UCI(2008)]{uci}
+P.~Cortez.
+\newblock Student Performance [dataset].
+\newblock UCI Machine Learning Repository, 2008.
+\newblock \url{https://doi.org/10.24432/C5TG7T}.
+
+\bibitem[Wilcoxon(1945)]{wilcoxon1945}
+F.~Wilcoxon.
+\newblock Individual comparisons by ranking methods.
+\newblock \emph{Biometrics Bulletin}, 1(6):80--83, 1945.
+
+\end{thebibliography}
+
+\end{document}
